@@ -1,0 +1,161 @@
+"""監看 FB 粉絲頁，發現「🎁獎勵序號🎁」就把下一行的序號貼到 Discord。只用 Python 內建模組。"""
+import json, os, re, subprocess, sys, tempfile, time
+# Anaconda 沒有先 activate 時，要補這個路徑才能用 HTTPS
+os.environ["PATH"] = os.path.join(sys.prefix, "Library", "bin") + os.pathsep + os.environ.get("PATH", "")
+import urllib.error, urllib.request
+from pathlib import Path
+
+PAGE = "https://www.facebook.com/kurobas.sr.tw?locale=zh_TW"
+KEYWORD = re.compile(r"🎁\s*獎勵序號\s*🎁")
+DAILY_AT = "12:30"  # 每天檢查時間；改完要再點一次 start.bat 才生效
+RETRY_WAIT = 600   # 每日檢查失敗時，隔幾秒再試（最多共 3 次）
+
+HERE = Path(__file__).resolve().parent
+WEBHOOK_FILE = HERE / "webhook.txt"
+SENT_FILE = HERE / "sent.json"
+LOG_FILE = HERE / "log.txt"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+
+
+def log(msg):
+    line = time.strftime("[%Y/%m/%d %H:%M:%S] ") + msg
+    print(line, flush=True)
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def fetch_http():
+    req = urllib.request.Request(PAGE, headers={
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-TW,zh;q=0.9",
+        "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def fetch_edge():
+    """備援：用 Windows 內建的 Edge 在背景開網頁（全新設定檔，不會用到你的 FB 帳號）。"""
+    for root in ("ProgramFiles(x86)", "ProgramFiles"):
+        exe = Path(os.environ.get(root, "")) / "Microsoft/Edge/Application/msedge.exe"
+        if exe.is_file():
+            break
+    else:
+        raise RuntimeError("找不到 Edge")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        return subprocess.run(
+            [str(exe), "--headless=new", "--disable-gpu", "--no-first-run",
+             f"--user-data-dir={d}", f"--user-agent={UA}", "--timeout=15000",
+             "--dump-dom", PAGE],
+            capture_output=True, timeout=90).stdout.decode("utf-8", "replace")
+
+
+def posts(html):
+    """貼文全文藏在網頁原始碼的 JSON 裡："message":{..."text":"..."}"""
+    found = re.findall(r'"message":\{[^{}]*?"text":("(?:[^"\\]|\\.)*")', html)
+    return list(dict.fromkeys(json.loads(s) for s in found))
+
+
+def codes(text):
+    out = []
+    for m in KEYWORD.finditer(text):
+        for line in text[m.end():].splitlines():
+            line = line.strip()
+            if line:
+                if "…" not in line:  # 被截斷的預覽不算
+                    out.append(line)
+                break
+    return out
+
+
+def read_posts():
+    for name, fetch in (("一般連線", fetch_http), ("Edge 備援", fetch_edge)):
+        try:
+            found = posts(fetch())
+            if found:
+                return found
+            log(f"{name}：沒有讀到貼文")
+        except Exception as e:
+            log(f"{name}失敗：{e}")
+    return []
+
+
+def send(webhook, code):
+    body = json.dumps({"content": code, "allowed_mentions": {"parse": []}}).encode()
+    req = urllib.request.Request(webhook, body, {
+        "Content-Type": "application/json", "User-Agent": "fb2dc/1.0"})
+    urllib.request.urlopen(req, timeout=30).close()
+
+
+def check(webhook, sent):
+    """回傳 True 表示這次檢查完整成功。"""
+    ok = True
+    found = read_posts()
+    new = [c for p in found for c in codes(p) if c not in sent]
+    for code in dict.fromkeys(new):
+        try:
+            send(webhook, code)
+        except Exception as e:  # 沒記錄成已發送，下一輪會重試
+            hint = "（Webhook 可能已失效，請刪掉 webhook.txt 後重開）" \
+                if getattr(e, "code", 0) in (401, 404) else ""
+            log(f"貼到 Discord 失敗：{e}{hint}")
+            ok = False
+            continue
+        sent.append(code)
+        SENT_FILE.write_text(json.dumps(sent, ensure_ascii=False), "utf-8")
+        log(f"已貼到 Discord：{code}")
+    if found and not new:
+        log(f"讀到 {len(found)} 篇貼文，沒有新序號")
+    return ok and bool(found)
+
+
+def get_webhook():
+    if WEBHOOK_FILE.exists():
+        return WEBHOOK_FILE.read_text("utf-8").strip()
+    while True:
+        url = input("請貼上 Discord Webhook 網址後按 Enter：").strip()
+        if re.match(r"https://(\w+\.)?discord(app)?\.com/api/webhooks/\d+/\S+$", url):
+            WEBHOOK_FILE.write_text(url, "utf-8")
+            return url
+        print("格式不對，應該長這樣：https://discord.com/api/webhooks/數字/一串英數字")
+
+
+def schedule():
+    """登記 Windows 工作排程；當時電腦沒開的話，開機後會補跑。"""
+    exe = Path(sys.executable)
+    quiet = exe.with_name("pythonw.exe")  # 不跳視窗
+    env = dict(os.environ, F_EXE=str(quiet if quiet.exists() else exe),
+               F_ARG=f'"{Path(__file__).resolve()}" --daily', F_DIR=str(HERE), F_AT=DAILY_AT)
+    ps = ("$ErrorActionPreference='Stop';"
+          "$a=New-ScheduledTaskAction -Execute $env:F_EXE -Argument $env:F_ARG -WorkingDirectory $env:F_DIR;"
+          "$t=New-ScheduledTaskTrigger -Daily -At $env:F_AT;"
+          "$s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;"
+          "Register-ScheduledTask -TaskName 'fb2dc' -Action $a -Trigger $t -Settings $s -Force | Out-Null")
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, capture_output=True)
+    if r.returncode:
+        log("每日排程設定失敗：" + r.stderr.decode(errors="replace").strip())
+    else:
+        log(f"已設定每天 {DAILY_AT} 自動檢查，這個視窗可以關掉了")
+
+
+def main():
+    daily = "--daily" in sys.argv
+    if daily and not WEBHOOK_FILE.exists():
+        return log("找不到 webhook.txt，請點一次 start.bat 重新設定")
+    webhook = get_webhook()
+    sent = json.loads(SENT_FILE.read_text("utf-8")) if SENT_FILE.exists() else []
+    if not daily:
+        check(webhook, sent)
+        return schedule()
+    for i in range(3):
+        if i:
+            time.sleep(RETRY_WAIT)
+        if check(webhook, sent):
+            break
+
+
+if __name__ == "__main__":
+    main()
