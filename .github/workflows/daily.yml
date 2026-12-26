@@ -3,9 +3,9 @@ name: 黑子籃球轉貼 Discord
 on:
   workflow_dispatch:        # 可以手動按「Run workflow」
   schedule:                 # UTC 時間，台灣時間要 +8
-    - cron: "5 4 * * *"     # 台灣 12:05 每日檢查
-    - cron: "5 7 * * *"     # 台灣 15:05 備援：今天已成功就直接略過
-    - cron: "5 11 * * *"    # 台灣 19:05 備援：同上
+    - cron: "5 16 * * *"    # 台灣 00:05（生日序號常在半夜發）
+    - cron: "5 4 * * *"     # 台灣 12:05（序號、平衡性專文）
+    - cron: "35 4 * * *"    # 台灣 12:35（維護公告）
 
 permissions:
   contents: write           # 用來記住已經貼過的序號
@@ -24,14 +24,12 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           WEBHOOK_BALANCE: ${{ secrets.DISCORD_WEBHOOK_BALANCE }}
-          EVENT: ${{ github.event_name }}
         run: |
           import hashlib, json, os, re, subprocess, sys, time, urllib.request
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
           PAGE = "https://www.facebook.com/kurobas.sr.tw?locale=zh_TW"
-          PHOTO = "https://www.facebook.com/photo/?fbid={}&locale=zh_TW"
           UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
           # 單獨一行的「🎁獎勵序號🎁」「活動序號」，下一行是英數字序號
@@ -40,6 +38,41 @@ jobs:
           UNTIL = re.compile(r"領取期限\W*\d[^~～\n]*[~～]\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}:\d{2}))?")
           # 標題行，例如「◆平衡性調整:」「#平衡性調整」；「- 」開頭的是更新項目清單，不算
           BALANCE = re.compile(r"^(?!\s*[-－‧・]).{0,10}平衡性調整.{0,5}$", re.M)
+          # 上線前的兩篇，只會補貼一次
+          BACKFILL = [
+              ("https://www.facebook.com/photo/?fbid=1094198370341451", """#平衡性調整
+          本次平衡性調整內容將於2026年12月09日維護後套用，
+          詳細調整項目還請參考下方詳細說明喔！
+          【球員平衡性調整】
+
+          提姆·鄧肯
+          1. 技能調整
+          -【王朝45度】投籃動作速度略微加快，並且更加難以阻攻。
+
+          ZONE青峰 大輝
+          1. 技能調整
+          -【ZONE】該狀態下，獲取額外能量轉換成ZONE持續時間增加。
+
+          LAST GAME 火神
+          1. 技能調整
+          -【俯衝空接轟炸】動作速度略微加快。
+
+          新世代之光 火神
+          1. 技能調整
+          -【猛虎漫步】能量上限+5。
+          -【野虎·變速跳投】動作速度略微加快。
+          -【猛虎漫步空接】動作速度略微降低。
+
+          帝光的奇蹟 黃瀨
+          1. 問題修復
+          -修復【青峰紫原·接球颶風灌籃】要求的提示會被對手看到的問題。"""),
+              ("https://www.facebook.com/photo/?fbid=1109636615464293", """◆平衡性調整:
+          （2026年12月23日維護）
+          LAST GAME日向
+
+          1. 技能調整
+          「不可侵犯投籃」、「撤步投籃」在非空位下投籃命中率略微下降。"""),
+          ]
           STATE = Path("state.json")
           now = datetime.now(timezone(timedelta(hours=8)))
           today, now_text = now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d %H:%M")
@@ -77,11 +110,11 @@ jobs:
                   try:
                       html = fetch(url)
                       if found := texts(html):
-                          return html, found
+                          return found
                       print(f"{name}沒讀到內容：{url}")
                   except Exception as e:
                       print(f"{name}失敗：{e}")
-              return "", []
+              return []
 
           def until(text):
               m = UNTIL.search(text)
@@ -117,29 +150,15 @@ jobs:
               sys.exit("還沒設定 Secret：DISCORD_WEBHOOK")
           state = json.loads(STATE.read_text("utf-8")) if STATE.exists() else {}
           state.pop("sent", None)                 # 舊版格式
+          state.pop("photos", None)
           state.setdefault("codes", {})           # 序號 -> 到期時間
           state.setdefault("balance", [])         # 已貼過的平衡性調整
-          state.setdefault("photos", [])          # 已讀過的相片貼文，不重複下載
-          if os.environ["EVENT"] == "schedule" and state.get("last_ok") == today:
-              print("今天已經檢查成功，略過")
-              sys.exit()
 
-          html, home = read(PAGE)
+          home = read(PAGE)
           if not home:
-              sys.exit("讀不到粉絲頁，可能是 Facebook 擋了這台主機；下一個時段會換一台再試")
-          ids = list(dict.fromkeys(re.findall(r'"__typename":"Photo"[^{}]{0,300}?"id":"(\d+)"', html)))
-          posts, done = {}, []
-          for i in reversed(ids):                 # 由舊到新
-              if i in state["photos"]:
-                  continue
-              time.sleep(2)
-              if found := read(PHOTO.format(i))[1]:
-                  done.append(i)
-                  for t in found:
-                      posts.setdefault(t, f"https://www.facebook.com/photo/?fbid={i}")
-          for t in home:
-              posts.setdefault(t, PAGE)
-          print(f"相片貼文 {len(ids)} 篇，這次新讀到 {len(done)} 篇；共檢查 {len(posts)} 則內文")
+              sys.exit("讀不到粉絲頁，可能是 Facebook 擋了這台主機；下次檢查會換一台再試")
+          posts = {**{text: url for url, text in BACKFILL}, **{t: PAGE for t in home}}
+          print(f"粉絲頁讀到 {len(home)} 篇貼文")
 
           try:
               for text, url in posts.items():
@@ -166,7 +185,6 @@ jobs:
               sys.exit(f"貼到 Discord 失敗，請檢查 Webhook：{e}")
 
           state["codes"] = {c: e for c, e in state["codes"].items() if not e or e > now_text}
-          state["photos"] = (state["photos"] + done)[-100:]
           state["last_ok"] = today
           save()
           print("目前未到期序號：", state["codes"])
