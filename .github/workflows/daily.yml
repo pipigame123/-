@@ -1,11 +1,11 @@
-name: 黑子籃球序號轉貼 Discord
+name: 黑子籃球轉貼 Discord
 
 on:
   workflow_dispatch:        # 可以手動按「Run workflow」
   schedule:                 # UTC 時間，台灣時間要 +8
-    - cron: "37 4 * * *"    # 台灣 12:37 每日檢查
-    - cron: "37 7 * * *"    # 台灣 15:37 備援：今天已成功就直接略過
-    - cron: "37 11 * * *"   # 台灣 19:37 備援：同上
+    - cron: "5 4 * * *"     # 台灣 12:05 每日檢查
+    - cron: "5 7 * * *"     # 台灣 15:05 備援：今天已成功就直接略過
+    - cron: "5 11 * * *"    # 台灣 19:05 備援：同上
 
 permissions:
   contents: write           # 用來記住已經貼過的序號
@@ -23,20 +23,29 @@ jobs:
         shell: python
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          WEBHOOK_BALANCE: ${{ secrets.DISCORD_WEBHOOK_BALANCE }}
           EVENT: ${{ github.event_name }}
         run: |
-          import json, os, re, subprocess, sys, urllib.request
+          import hashlib, json, os, re, subprocess, sys, time, urllib.request
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
           PAGE = "https://www.facebook.com/kurobas.sr.tw?locale=zh_TW"
-          KEYWORD = re.compile(r"🎁\s*獎勵序號\s*🎁")
+          PHOTO = "https://www.facebook.com/photo/?fbid={}&locale=zh_TW"
           UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+          # 單獨一行的「🎁獎勵序號🎁」「活動序號」，下一行是英數字序號
+          CODE = re.compile(r"^\W*(?:獎勵|活動)序號\W*\n\s*([A-Za-z0-9]{6,})[ \t]*$", re.M)
+          # 「領取期限」後面的「開始 ~ 結束」，只取結束時間
+          UNTIL = re.compile(r"領取期限\W*\d[^~～\n]*[~～]\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}:\d{2}))?")
+          # 標題行，例如「◆平衡性調整:」「#平衡性調整」；「- 」開頭的是更新項目清單，不算
+          BALANCE = re.compile(r"^(?!\s*[-－‧・]).{0,10}平衡性調整.{0,5}$", re.M)
           STATE = Path("state.json")
+          now = datetime.now(timezone(timedelta(hours=8)))
+          today, now_text = now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d %H:%M")
 
-          def fetch_http():
-              req = urllib.request.Request(PAGE, headers={
+          def fetch_http(url):
+              req = urllib.request.Request(url, headers={
                   "User-Agent": UA, "Accept": "text/html,*/*;q=0.8",
                   "Accept-Language": "zh-TW,zh;q=0.9",
                   "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
@@ -45,61 +54,122 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   return r.read().decode("utf-8", "replace")
 
-          def fetch_chrome():
+          def fetch_chrome(url):
               return subprocess.run(
                   ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-                   f"--user-agent={UA}", "--timeout=15000", "--dump-dom", PAGE],
+                   f"--user-agent={UA}", "--timeout=15000", "--dump-dom", url],
                   capture_output=True, timeout=90).stdout.decode("utf-8", "replace")
 
-          def posts(html):
-              found = re.findall(r'"message":\{[^{}]*?"text":("(?:[^"\\]|\\.)*")', html)
-              return list(dict.fromkeys(json.loads(s) for s in found))
+          def texts(html):
+              """貼文在 "message":{...,"text":"..."}；網友留言放在別的欄位，不會被讀到。"""
+              out = []
+              for m in re.finditer(r'"message":(?=\{)', html):
+                  try:
+                      text = json.JSONDecoder().raw_decode(html, m.end())[0].get("text")
+                  except ValueError:
+                      continue
+                  if text and text not in out:
+                      out.append(text)
+              return out
 
-          def codes(text):
-              for m in KEYWORD.finditer(text):
-                  line = next((x.strip() for x in text[m.end():].splitlines() if x.strip()), "")
-                  if line and "…" not in line:
-                      yield line
+          def read(url):
+              for name, fetch in (("一般連線", fetch_http), ("Chrome", fetch_chrome)):
+                  try:
+                      html = fetch(url)
+                      if found := texts(html):
+                          return html, found
+                      print(f"{name}沒讀到內容：{url}")
+                  except Exception as e:
+                      print(f"{name}失敗：{e}")
+              return "", []
 
-          def send(webhook, code):
-              body = json.dumps({"content": code, "allowed_mentions": {"parse": []}}).encode()
-              urllib.request.urlopen(urllib.request.Request(webhook, body, {
-                  "Content-Type": "application/json", "User-Agent": "fb2dc/1.0"}), timeout=30).close()
+          def until(text):
+              m = UNTIL.search(text)
+              return f"{m[1]}-{m[2]:0>2}-{m[3]:0>2} {(m[4] or '23:59'):0>5}" if m else ""
 
-          webhook = os.environ["WEBHOOK"].strip()
-          if not webhook:
+          def balance(text):
+              m = BALANCE.search(text)
+              if not m:
+                  return ""
+              body = re.split(r"^={5,}", text[m.end():], maxsplit=1, flags=re.M)[0]
+              body = re.sub(r"\A\s*-{5,}[ \t]*\n", "", body)       # 開頭的分隔線
+              return re.sub(r"(?:\s*(?:-{5,}|#\S+))+\s*\Z", "", body).strip()  # 結尾的 hashtag
+
+          def send(webhook, text):
+              """Discord 單則上限 2000 字，太長就分段。"""
+              parts = [""]
+              for line in text.splitlines():
+                  if len(parts[-1]) + len(line) > 1800:
+                      parts.append("")
+                  parts[-1] += line + "\n"
+              for part in parts:
+                  body = json.dumps({"content": part.strip(), "allowed_mentions": {"parse": []}}).encode()
+                  urllib.request.urlopen(urllib.request.Request(webhook, body, {
+                      "Content-Type": "application/json", "User-Agent": "fb2dc/1.0"}), timeout=30).close()
+                  time.sleep(1)
+
+          def save():
+              STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), "utf-8")
+
+          hook_code = os.environ["WEBHOOK"].strip()
+          hook_balance = os.environ["WEBHOOK_BALANCE"].strip()
+          if not hook_code:
               sys.exit("還沒設定 Secret：DISCORD_WEBHOOK")
-          state = json.loads(STATE.read_text("utf-8")) if STATE.exists() else {"sent": [], "last_ok": ""}
-          today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-          if os.environ["EVENT"] == "schedule" and state["last_ok"] == today:
+          state = json.loads(STATE.read_text("utf-8")) if STATE.exists() else {}
+          state.pop("sent", None)                 # 舊版格式
+          state.setdefault("codes", {})           # 序號 -> 到期時間
+          state.setdefault("balance", [])         # 已貼過的平衡性調整
+          state.setdefault("photos", [])          # 已讀過的相片貼文，不重複下載
+          if os.environ["EVENT"] == "schedule" and state.get("last_ok") == today:
               print("今天已經檢查成功，略過")
               sys.exit()
 
-          found = []
-          for name, fetch in (("一般連線", fetch_http), ("Chrome", fetch_chrome)):
-              try:
-                  found = posts(fetch())
-                  print(f"{name}：讀到 {len(found)} 篇貼文")
-              except Exception as e:
-                  print(f"{name}失敗：{e}")
-              if found:
-                  break
-          if not found:
-              sys.exit("讀不到貼文，可能是 Facebook 擋了這台主機；下一個時段會換一台再試")
+          html, home = read(PAGE)
+          if not home:
+              sys.exit("讀不到粉絲頁，可能是 Facebook 擋了這台主機；下一個時段會換一台再試")
+          ids = list(dict.fromkeys(re.findall(r'"__typename":"Photo"[^{}]{0,300}?"id":"(\d+)"', html)))
+          posts, done = {}, []
+          for i in reversed(ids):                 # 由舊到新
+              if i in state["photos"]:
+                  continue
+              time.sleep(2)
+              if found := read(PHOTO.format(i))[1]:
+                  done.append(i)
+                  for t in found:
+                      posts.setdefault(t, f"https://www.facebook.com/photo/?fbid={i}")
+          for t in home:
+              posts.setdefault(t, PAGE)
+          print(f"相片貼文 {len(ids)} 篇，這次新讀到 {len(done)} 篇；共檢查 {len(posts)} 則內文")
 
-          new = [c for c in dict.fromkeys(c for p in found for c in codes(p)) if c not in state["sent"]]
-          for code in new:
-              try:
-                  send(webhook, code)
-              except Exception as e:
-                  sys.exit(f"貼到 Discord 失敗，請檢查 Webhook：{e}")
-              state["sent"].append(code)
-              STATE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
-              print("已貼到 Discord：", code)
-          if not new:
-              print("沒有新序號")
+          try:
+              for text, url in posts.items():
+                  for code in CODE.findall(text):
+                      end = until(text)
+                      if code in state["codes"] or (end and end <= now_text):
+                          continue
+                      send(hook_code, f"{code}　到期：{end or '貼文未標示'}")
+                      state["codes"][code] = end
+                      save()
+                      print("已貼序號：", code, end)
+              for text, url in posts.items():
+                  body = balance(text)
+                  key = hashlib.sha1(body.encode()).hexdigest()[:12]
+                  if not body or key in state["balance"]:
+                      continue
+                  if not hook_balance:
+                      sys.exit("有平衡性調整要貼，但還沒設定 Secret：DISCORD_WEBHOOK_BALANCE")
+                  send(hook_balance, f"**【平衡性調整】** <{url}>\n{body}")
+                  state["balance"].append(key)
+                  save()
+                  print("已貼平衡性調整：", url)
+          except OSError as e:
+              sys.exit(f"貼到 Discord 失敗，請檢查 Webhook：{e}")
+
+          state["codes"] = {c: e for c, e in state["codes"].items() if not e or e > now_text}
+          state["photos"] = (state["photos"] + done)[-100:]
           state["last_ok"] = today
-          STATE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+          save()
+          print("目前未到期序號：", state["codes"])
 
       - name: 記住已貼過的序號
         if: always()
